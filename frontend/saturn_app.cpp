@@ -34,7 +34,7 @@
 #include "touch_pad.h"
 
 #ifndef SATURN_APP_VERSION
-#define SATURN_APP_VERSION "2.2.0"
+#define SATURN_APP_VERSION "2.2.1"
 #endif
 #ifndef SATURN_APP_BUILD
 #define SATURN_APP_BUILD "6"

@@ -81,7 +81,7 @@ android {
         // Production carries 3 (0.2.1) and Play never accepts a code at or
         // below what is already there.
         versionCode = 6
-        versionName = "2.2.0"
+        versionName = "2.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // Only the ABI the core has actually been built for. Listing more
