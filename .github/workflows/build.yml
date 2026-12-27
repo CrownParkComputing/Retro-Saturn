@@ -24,6 +24,7 @@ jobs:
   # only be produced where the secret is, and that is here.
   # ------------------------------------------------------------------
   android-native:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -92,6 +93,7 @@ jobs:
   # build as well is gone -- it was the interface the native app replaced,
   # and CI was still compiling it long after nothing shipped it.
   linux:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -108,3 +110,250 @@ jobs:
       - name: Run native tests
         run: |
           ctest --test-dir build/core-linux --output-on-failure --parallel 2
+
+  # ------------------------------------------------------------------
+  # The iOS app, on demand. The native app has had no iOS CI job since
+  # the Flutter shell was removed, so 2.2.0's archive was built on a Mac.
+  # This is the same build (tool/build-ios.sh), archived unsigned and
+  # signed at export, then uploaded -- which is what a listing-only
+  # release needs, and why it no longer needs a Mac.
+  #
+  # Dispatch only, so pushes and pull requests keep costing what they cost.
+  # The Android and Linux jobs above skip a dispatch for the same reason.
+  # ------------------------------------------------------------------
+  ios:
+    name: Build, sign and upload the iOS app
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      TEAM_ID: 88A3T9K9C5
+      BUNDLE_ID: com.crownparkcomputing.saturnretro
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Apple rejects an upload built against an SDK older than 26, and says
+      # so only after the whole IPA has transferred -- a full build plus an
+      # upload spent to learn the toolchain was wrong. The check runs first so
+      # a wrong toolchain fails in seconds. The image default is preferred: it
+      # is the only Xcode whose iOS platform components are downloaded, and
+      # another one can list the SDK and still not build for a device.
+      - name: Select an Xcode with the iOS 26 SDK or newer
+        run: |
+          set -euo pipefail
+          sdk_major() {
+            DEVELOPER_DIR="$1/Contents/Developer" xcodebuild -showsdks 2>/dev/null \
+              | sed -n 's/.*-sdk iphoneos\([0-9][0-9]*\).*/\1/p' | sort -n | tail -1
+          }
+
+          pick=""
+          if [ -d /Applications/Xcode.app ]; then
+            v=$(sdk_major /Applications/Xcode.app || true)
+            if [ -n "$v" ] && [ "$v" -ge 26 ]; then pick=/Applications/Xcode.app; fi
+          fi
+
+          # Only if the default is too old. Compared on the full version, not
+          # the major: every Xcode here reports iOS SDK 26, so a major-only
+          # comparison never advances and keeps whichever sorted first.
+          if [ -z "$pick" ]; then
+            best=""
+            for app in $(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V); do
+              v=$(sdk_major "$app" || true)
+              [ -n "$v" ] && [ "$v" -ge 26 ] || continue
+              best="$app"
+            done
+            pick="$best"
+          fi
+
+          if [ -z "$pick" ]; then
+            echo "::error::No Xcode on this runner has the iOS 26 SDK."
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+
+          sudo xcode-select -s "$pick/Contents/Developer"
+          echo "selected $pick"
+          xcodebuild -version
+          # Listed is not the same as installed, so prove the platform is real.
+          sdks="$(xcode-select -p)/Platforms/iPhoneOS.platform/Developer/SDKs"
+          ls "$sdks" || { echo "::error::no iPhoneOS SDKs under $sdks"; exit 1; }
+
+      - name: Install native build tools
+        run: |
+          set -euo pipefail
+          brew install cmake ninja
+          echo "CMAKE_BIN=$(brew --prefix cmake)/bin/cmake" >> "$GITHUB_ENV"
+          echo "NINJA_BIN=$(brew --prefix ninja)/bin/ninja" >> "$GITHUB_ENV"
+          "$(brew --prefix cmake)/bin/cmake" --version
+
+      # A dispatch with no secrets is a mistake rather than a fork running
+      # the build for its own sake: this job exists to produce an uploadable
+      # build, so it fails loudly instead of quietly building one nobody can
+      # submit.
+      - name: Do we have signing and API credentials?
+        id: creds
+        run: |
+          if [ -n "${{ secrets.APPSTORE_CERT_BASE64 }}" ] \
+             && [ -n "${{ secrets.APPSTORE_PROFILE_BASE64 }}" ] \
+             && [ -n "${{ secrets.ASC_KEY_P8_BASE64 }}" ]; then
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no signing or API secrets on this repository"
+            exit 1
+          fi
+
+      - name: Import the signing certificate and profile
+        if: steps.creds.outputs.have == 'true'
+        env:
+          CERT_BASE64: ${{ secrets.APPSTORE_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.APPSTORE_CERT_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.APPSTORE_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN=build.keychain
+          security create-keychain -p actions "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security set-keychain-settings "$KEYCHAIN"     # no auto-lock mid-build
+          security unlock-keychain -p actions "$KEYCHAIN"
+          echo "$CERT_BASE64" | base64 --decode > cert.p12
+          security import cert.p12 -k "$KEYCHAIN" -P "$CERT_PASSWORD" \
+            -T /usr/bin/codesign
+          # codesign: belongs in this list. Without it the key is present,
+          # `security find-identity` reports it as valid, and every signing
+          # attempt fails with errSecInternalComponent -- which reads as a
+          # broken certificate and is not one.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k actions "$KEYCHAIN"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROFILE_BASE64" | base64 --decode \
+            > "$HOME/Library/MobileDevice/Provisioning Profiles/retrosaturn.mobileprovision"
+          rm -f cert.p12
+
+      # App Store Connect refuses a CFBundleVersion it has already seen, and
+      # says so only after the whole upload has transferred. A timestamp is
+      # monotonic without asking the server what the highest number is.
+      - name: Choose a build number
+        id: buildno
+        run: echo "n=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
+
+      # The same script the Mac build uses: SDL3 from source, then the core
+      # and the frontend through the generated Xcode project.
+      - name: Build SDL3, the core and the app
+        env:
+          IOS_BUILD_NUMBER: ${{ steps.buildno.outputs.n }}
+        run: |
+          set -euo pipefail
+          JOBS="$(sysctl -n hw.ncpu)" ./tool/build-ios.sh iphoneos
+
+      - name: Archive unsigned
+        run: |
+          set -euo pipefail
+          project=build/apple/iphoneos/RetroSaturn.xcodeproj
+          [ -d "$project" ] || { echo "::error::no generated project at $project"; exit 1; }
+          scheme=$(xcodebuild -project "$project" -list -json \
+            | python3 -c 'import json,sys; print(next((s for s in json.load(sys.stdin)["project"]["schemes"] if s == "RetroSaturn"), ""))')
+          if [ -z "$scheme" ]; then
+            echo "::error::the generated project has no RetroSaturn scheme"
+            xcodebuild -project "$project" -list || true
+            exit 1
+          fi
+          xcodebuild archive \
+            -project "$project" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/apple/RetroSaturn.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="$TEAM_ID"
+
+      # Signed here rather than at archive time: the app is the only thing
+      # that needs a profile, and export is where the profile is applied.
+      - name: Export a signed IPA
+        run: |
+          set -euo pipefail
+          profile="$HOME/Library/MobileDevice/Provisioning Profiles/retrosaturn.mobileprovision"
+          plist="$(security cms -D -i "$profile")"
+          name="$(printf '%s' "$plist" | plutil -extract Name raw -o - -)"
+          appid="$(printf '%s' "$plist" | plutil -extract Entitlements.application-identifier raw -o - -)"
+          case "$appid" in
+            *".$BUNDLE_ID") ;;
+            *) echo "::error::the profile is for $appid, not $BUNDLE_ID"; exit 1 ;;
+          esac
+          echo "profile: $name"
+          cat > build/apple/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict><key>$BUNDLE_ID</key><string>$name</string></dict>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath build/apple/RetroSaturn.xcarchive \
+            -exportOptionsPlist build/apple/ExportOptions.plist \
+            -exportPath build/apple/ipa
+          ls -l build/apple/ipa
+
+      # The train has to be the one App Store Connect will be asked for, and
+      # the build number the one the upload reserved. Both are checked here,
+      # where a mismatch is cheap, rather than after a transfer.
+      - name: Check the exported bundle
+        run: |
+          set -euo pipefail
+          expected=$(sed -n 's/^project(RetroSaturn VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          ipa=$(ls build/apple/ipa/*.ipa | head -1)
+          rm -rf "$RUNNER_TEMP/ipacheck"
+          mkdir -p "$RUNNER_TEMP/ipacheck"
+          unzip -q "$ipa" -d "$RUNNER_TEMP/ipacheck"
+          app=$(ls -d "$RUNNER_TEMP/ipacheck/Payload"/*.app | head -1)
+          train=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")
+          build=$(plutil -extract CFBundleVersion raw -o - "$app/Info.plist")
+          echo "train $train, build $build"
+          [ "$train" = "$expected" ] || { echo "::error::train is $train, expected $expected"; exit 1; }
+          [ "$build" = "${{ steps.buildno.outputs.n }}" ] || { echo "::error::build number is $build"; exit 1; }
+          plutil -extract ITSAppUsesNonExemptEncryption raw -o - "$app/Info.plist" >/dev/null \
+            || { echo "::error::ITSAppUsesNonExemptEncryption is missing from Info.plist"; exit 1; }
+
+      - name: Upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          # altool finds the key by this exact filename, derived from the key
+          # id -- it is not configurable.
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode \
+            > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          ipa=$(ls build/apple/ipa/*.ipa | head -1)
+          echo "uploading $ipa"
+          # No --validate-app first: structural checks run server-side AFTER
+          # the transfer, so a clean validation proves nothing and only costs
+          # a second upload of the same bytes.
+          xcrun altool --upload-app -f "$ipa" -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          rm -f "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+
+      - name: Keep the IPA for the record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retro-saturn-ipa
+          path: build/apple/ipa/*.ipa
+          if-no-files-found: warn
+          retention-days: 30
+

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(RetroSaturn VERSION 2.2.0 LANGUAGES C CXX)
+project(RetroSaturn VERSION 2.2.1 LANGUAGES C CXX)
 set(SATURN_APP_BUILD "6" CACHE STRING "Store build number")
 set(SATURN_APPLE_TEAM "88A3T9K9C5" CACHE STRING "Existing Apple development team")
 set(SATURN_IOS_SIGNING_PROFILE "" CACHE STRING "Optional distribution profile UUID for an iOS archive")
